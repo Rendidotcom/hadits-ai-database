@@ -1,0 +1,8 @@
+{
+  "name": "Hadits AI Database",
+  "description": "Scholarly Hadith archive and AI-assisted research database for searching, studying, and cataloging authentic narrations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
