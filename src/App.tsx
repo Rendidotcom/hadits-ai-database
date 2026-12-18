@@ -55,7 +55,25 @@ export default function App() {
     async function loadArchive() {
       try {
         const savedRaw = localStorage.getItem(STORAGE_KEY);
-        const savedCustom: HadithRecord[] = savedRaw ? JSON.parse(savedRaw) : [];
+        let savedCustom: HadithRecord[] = [];
+        if (savedRaw) {
+          try {
+            const parsed = JSON.parse(savedRaw);
+            if (Array.isArray(parsed)) {
+              savedCustom = parsed.filter(
+                (item): item is HadithRecord =>
+                  Boolean(item) &&
+                  typeof item === 'object' &&
+                  typeof item.id === 'string' &&
+                  typeof item.title === 'string' &&
+                  typeof item.arabic === 'string' &&
+                  typeof item.translationEn === 'string'
+              );
+            }
+          } catch {
+            localStorage.removeItem(STORAGE_KEY);
+          }
+        }
 
         const res = await fetch('/api/hadiths');
         if (!res.ok) {

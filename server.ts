@@ -1,13 +1,17 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { HADITH_ARCHIVE } from './src/data/hadithArchive.ts';
 import type {
   HadithAnalysis,
+  HadithCollection,
+  HadithGrade,
   HadithRecord,
   HadithResearchResponse,
+  HadithTopic,
 } from './src/types/hadith.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,9 +19,112 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
+const MAX_CUSTOM_RECORDS = 100;
+
+const ALLOWED_COLLECTIONS = new Set<HadithCollection>([
+  'Sahih al-Bukhari',
+  'Sahih Muslim',
+  'Jami at-Tirmidhi',
+  'Sunan Abu Dawud',
+  'Sunan an-Nasai',
+  'Sunan Ibn Majah',
+  'Arbain an-Nawawi',
+]);
+
+const ALLOWED_TOPICS = new Set<HadithTopic>([
+  'Intention & Sincerity',
+  'Ethics & Character',
+  'Knowledge & Wisdom',
+  'Worship & Devotion',
+  'Social Responsibility',
+  'Patience & Gratitude',
+]);
+
+const ALLOWED_GRADES = new Set<HadithGrade>(['Sahih', 'Hasan']);
 
 // In-memory store seeded with curated authentic Hadith archive
 const hadithStore: HadithRecord[] = [...HADITH_ARCHIVE];
+
+interface RateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  message: string;
+}) {
+  const buckets = new Map<string, RateLimitBucket>();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    // Prune expired entries occasionally to bound memory usage
+    if (buckets.size > 1000) {
+      for (const [key, entry] of buckets.entries()) {
+        if (entry.resetAt <= now) {
+          buckets.delete(key);
+        }
+      }
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const current = buckets.get(clientIp);
+
+    if (!current || current.resetAt <= now) {
+      buckets.set(clientIp, { count: 1, resetAt: now + options.windowMs });
+      return next();
+    }
+
+    if (current.count >= options.maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      return res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: options.message,
+      });
+    }
+
+    current.count += 1;
+    return next();
+  };
+}
+
+function verifySameOrigin(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+
+  const origin = req.get('origin');
+  const expectedHost = (req.get('x-forwarded-host') || req.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (origin) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (expectedHost && parsedOrigin.host.toLowerCase() !== expectedHost) {
+        return res.status(403).json({
+          code: 'ORIGIN_MISMATCH',
+          error: 'Cross-origin mutation requests are not permitted.',
+        });
+      }
+    } catch {
+      return res.status(403).json({
+        code: 'INVALID_ORIGIN',
+        error: 'Invalid request origin header.',
+      });
+    }
+  }
+
+  return next();
+}
+
+function readBoundedString(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -61,24 +168,57 @@ function formatGeminiError(err: unknown): { status: number; message: string; cod
   return {
     status: 502,
     code: 'UPSTREAM_ERROR',
-    message: `Unable to reach the AI research service: ${rawMessage}`,
+    message: 'Unable to reach the AI research service right now. Please try again later.',
   };
 }
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '64kb' }));
+
+  const generalApiLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 120,
+    message: 'Too many API requests. Please wait a moment and try again.',
+  });
+
+  const mutationLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 20,
+    message: 'Too many catalog changes submitted. Please wait a minute before trying again.',
+  });
+
+  const aiLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 12,
+    message: 'AI research rate limit reached. Please wait a minute before sending another inquiry.',
+  });
+
+  app.use('/api', generalApiLimiter);
+  app.use('/api', verifySameOrigin);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, count: hadithStore.length });
   });
 
   app.get('/api/hadiths', (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-    const collection =
-      typeof req.query.collection === 'string' ? req.query.collection.trim() : '';
-    const topic = typeof req.query.topic === 'string' ? req.query.topic.trim() : '';
-    const grade = typeof req.query.grade === 'string' ? req.query.grade.trim() : '';
+    const q = readBoundedString(req.query.q, 200).toLowerCase();
+    const collection = readBoundedString(req.query.collection, 64);
+    const topic = readBoundedString(req.query.topic, 64);
+    const grade = readBoundedString(req.query.grade, 16);
 
     const filtered = hadithStore.filter((item) => {
       if (collection && collection !== 'All' && item.collection !== collection) {
@@ -113,40 +253,66 @@ async function createApp() {
     res.json({ items: filtered, total: hadithStore.length });
   });
 
-  app.post('/api/hadiths', (req, res) => {
-    const body = req.body as Partial<HadithRecord> | undefined;
-    if (
-      !body ||
-      !body.title?.trim() ||
-      !body.arabic?.trim() ||
-      !body.translationEn?.trim() ||
-      !body.narrator?.trim() ||
-      !body.collection?.trim() ||
-      !body.number?.trim()
-    ) {
+  app.post('/api/hadiths', mutationLimiter, (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Invalid request payload.' });
+    }
+
+    const customCount = hadithStore.filter((item) => item.isCustom).length;
+    if (customCount >= MAX_CUSTOM_RECORDS) {
+      return res.status(429).json({
+        error: 'Archive custom entry capacity reached. Remove older custom entries first.',
+      });
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const title = readBoundedString(body.title, 200);
+    const arabic = readBoundedString(body.arabic, 2000);
+    const translationEn = readBoundedString(body.translationEn, 2000);
+    const narrator = readBoundedString(body.narrator, 120);
+    const number = readBoundedString(body.number, 32);
+    const collectionRaw = readBoundedString(body.collection, 64) as HadithCollection;
+
+    if (!title || !arabic || !translationEn || !narrator || !number || !collectionRaw) {
       return res.status(400).json({
         error:
           'Title, Arabic text, English translation, narrator, collection, and reference number are required.',
       });
     }
 
+    if (!ALLOWED_COLLECTIONS.has(collectionRaw)) {
+      return res.status(400).json({ error: 'Unsupported Hadith collection selected.' });
+    }
+
+    const gradeRaw = readBoundedString(body.grade, 16) as HadithGrade;
+    const grade: HadithGrade = ALLOWED_GRADES.has(gradeRaw) ? gradeRaw : 'Sahih';
+
+    const topicRaw = readBoundedString(body.topic, 64) as HadithTopic;
+    const topic: HadithTopic = ALLOWED_TOPICS.has(topicRaw) ? topicRaw : 'Ethics & Character';
+
+    const book = readBoundedString(body.book, 160) || 'General Archive';
+    const transliteration = readBoundedString(body.transliteration, 2000);
+    const translationId = readBoundedString(body.translationId, 2000) || translationEn;
+
+    const rawSanad = Array.isArray(body.sanadChain) ? body.sanadChain.slice(0, 20) : [];
+    const sanadChain = rawSanad
+      .map((s) => readBoundedString(s, 120))
+      .filter(Boolean);
+
     const newRecord: HadithRecord = {
-      id: `custom-${Date.now()}`,
-      collection: body.collection,
-      book: body.book?.trim() || 'General Archive',
-      number: body.number.trim(),
-      narrator: body.narrator.trim(),
-      grade: body.grade === 'Hasan' ? 'Hasan' : 'Sahih',
-      topic: body.topic || 'Ethics & Character',
-      title: body.title.trim(),
-      arabic: body.arabic.trim(),
-      transliteration: body.transliteration?.trim() || '',
-      translationEn: body.translationEn.trim(),
-      translationId: body.translationId?.trim() || body.translationEn.trim(),
-      sanadChain:
-        Array.isArray(body.sanadChain) && body.sanadChain.length > 0
-          ? body.sanadChain.map((s) => String(s).trim()).filter(Boolean)
-          : [body.narrator.trim()],
+      id: `custom-${crypto.randomUUID()}`,
+      collection: collectionRaw,
+      book,
+      number,
+      narrator,
+      grade,
+      topic,
+      title,
+      arabic,
+      transliteration,
+      translationEn,
+      translationId,
+      sanadChain: sanadChain.length > 0 ? sanadChain : [narrator],
       isCustom: true,
     };
 
@@ -154,8 +320,12 @@ async function createApp() {
     return res.status(201).json({ item: newRecord });
   });
 
-  app.delete('/api/hadiths/:id', (req, res) => {
-    const { id } = req.params;
+  app.delete('/api/hadiths/:id', mutationLimiter, (req, res) => {
+    const id = readBoundedString(req.params.id, 64);
+    if (!/^custom-[a-zA-Z0-9-]+$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid custom Hadith identifier.' });
+    }
+
     const index = hadithStore.findIndex((item) => item.id === id && item.isCustom);
     if (index === -1) {
       return res.status(404).json({ error: 'Custom Hadith record not found.' });
@@ -164,11 +334,18 @@ async function createApp() {
     return res.json({ deleted: id });
   });
 
-  app.post('/api/hadiths/analyze', async (req, res) => {
-    const { hadithId, language } = (req.body ?? {}) as {
-      hadithId?: string;
-      language?: 'en' | 'id';
-    };
+  app.post('/api/hadiths/analyze', aiLimiter, async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Invalid request payload.' });
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const hadithId = readBoundedString(body.hadithId, 64);
+    const language = body.language === 'id' ? 'id' : 'en';
+
+    if (!hadithId) {
+      return res.status(400).json({ error: 'A valid Hadith ID is required.' });
+    }
 
     const hadith = hadithStore.find((item) => item.id === hadithId);
     if (!hadith) {
@@ -267,14 +444,23 @@ async function createApp() {
     }
   });
 
-  app.post('/api/hadiths/research', async (req, res) => {
-    const { question, language } = (req.body ?? {}) as {
-      question?: string;
-      language?: 'en' | 'id';
-    };
+  app.post('/api/hadiths/research', aiLimiter, async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Invalid request payload.' });
+    }
 
-    if (!question?.trim()) {
+    const body = req.body as Record<string, unknown>;
+    const rawQuestion = typeof body.question === 'string' ? body.question.trim() : '';
+    const language = body.language === 'id' ? 'id' : 'en';
+
+    if (!rawQuestion) {
       return res.status(400).json({ error: 'Please enter a research question or topic.' });
+    }
+
+    if (rawQuestion.length > 600) {
+      return res.status(400).json({
+        error: 'Research question must be 600 characters or fewer.',
+      });
     }
 
     const ai = getGeminiClient();
@@ -300,7 +486,7 @@ async function createApp() {
         model: 'gemini-4-hydrogen',
         store: false,
         system_instruction: `You are a scholarly Hadith research assistant. Respond in ${targetLang}. Ground your answer primarily in the curated Hadith archive provided below. Only include IDs in matchedIds that exist verbatim in the provided archive list. Be clear, concise, and faithful to classical Hadith scholarship.`,
-        input: `User Research Query: "${question.trim()}"\n\nCurated Hadith Archive:\n${catalogSummary}`,
+        input: `User Research Query: "${rawQuestion}"\n\nCurated Hadith Archive:\n${catalogSummary}`,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -354,6 +540,13 @@ async function createApp() {
         error: formatted.message,
       });
     }
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    return next(err);
   });
 
   if (process.env.NODE_ENV === 'production') {
